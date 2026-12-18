@@ -16,3 +16,7 @@ coverage/
 
 # local env
 .env
+
+spec/
+docs/memory/
+docs/features.md

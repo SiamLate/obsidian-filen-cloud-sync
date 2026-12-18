@@ -4,8 +4,8 @@
  * silence — against a stateful in-memory mock Filen client.
  */
 
-import { describe, expect, it } from "vitest";
-import type { FilenClient } from "../src/filen/client";
+import { describe, expect, it, vi } from "vitest";
+import { DownloadIntegrityError, type FilenClient } from "../src/filen/client";
 import { sha512Hex } from "../src/filen/crypto";
 import type { StoredCredentials } from "../src/filen/types";
 import type { FilenSyncSettings } from "../src/settings";
@@ -69,7 +69,7 @@ function makeMockClient() {
 			downloads++;
 			const entry = [...remoteFiles.values()].find(f => f.uuid === location.uuid);
 			if (!entry) throw new Error(`unknown remote uuid ${location.uuid}`);
-			return { data: entry.data.slice(0), verified: true };
+			return { data: entry.data.slice(0), integrity: "verified" };
 		},
 	};
 
@@ -241,6 +241,24 @@ describe("enable (toggle off→on)", () => {
 		expect(await sync.enable()).toBe(true);
 		expect(mock.uploads).toBe(1); // seeded
 		expect(remotePrefsFile(mock)?.version).toBe(1);
+	});
+
+	it.each(["mismatch", "missing-hash"] as const)("keeps both copies of shared settings on %s", async outcome => {
+		const { sync, settings, mock, logs } = makeHarness();
+		writeRemotePrefs(mock, {
+			conflictPolicy: "keep_newer", conflictResolution: "ask", excludeDotFiles: false,
+			ignorePatterns: "*.tmp", ignoredFolders: [], configSyncAllowlist: [],
+		}, "other-device", T0 + 5000);
+		const download = vi.spyOn(mock.client, "downloadFile");
+		if (outcome === "mismatch") download.mockRejectedValue(new DownloadIntegrityError());
+		else download.mockResolvedValue({ data: new ArrayBuffer(0), integrity: outcome });
+
+		expect(await sync.enable()).toBe(false);
+		await sync.afterRun(await remoteTreeOf(mock));
+		expect(settings.conflictPolicy).toBe("keep_both");
+		expect(mock.uploads).toBe(0);
+		expect(download).toHaveBeenCalledTimes(2);
+		expect(logs.join("\n")).toMatch(outcome === "mismatch" ? /SHA-512 mismatch/ : /missing SHA-512 hash/);
 	});
 
 	it("not connected → false + Notice, no traffic", async () => {

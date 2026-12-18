@@ -38,7 +38,7 @@ describe("aggregated conflict notices (v0.8.0 feature 7)", () => {
 		const conflictNotices = h.notices.filter(n => n.includes("conflict"));
 		expect(conflictNotices).toHaveLength(1);
 		expect(conflictNotices[0]).toContain("3 conflicts");
-		expect(conflictNotices[0]).toContain("kept both copies");
+		expect(conflictNotices[0]).toContain("conflicts detected");
 
 		// The log still carries each conflict individually.
 		const logged = h.log.getEntries().filter(e => e.level === "conflict");

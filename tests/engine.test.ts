@@ -6,9 +6,9 @@
  * stateful mock Filen client (obsidian is aliased to tests/mocks).
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { App, Vault } from "obsidian";
-import type { FilenClient } from "../src/filen/client";
+import { DownloadIntegrityError, type FilenClient } from "../src/filen/client";
 import { sha512Hex } from "../src/filen/crypto";
 import type { StoredCredentials } from "../src/filen/types";
 import { ConflictPromptRequest, ConflictResolver, SyncEngine } from "../src/sync/engine";
@@ -304,7 +304,7 @@ function makeMockClient() {
 			const entry = [...remoteFiles.values()].find(f => f.uuid === location.uuid)
 				?? versions.get(location.uuid);
 			if (!entry) throw new Error(`unknown remote uuid ${location.uuid}`);
-			return { data: entry.data.slice(0), verified: true };
+			return { data: entry.data.slice(0), integrity: "verified" };
 		},
 		fileTrash: async (uuid: string) => {
 			for (const [key, entry] of remoteFiles) {
@@ -398,11 +398,13 @@ function makeMockClient() {
 
 /* ---------------- harness ---------------- */
 
-function makeEngine(conflictResolver?: ConflictResolver) {
+function makeEngine(conflictResolver?: ConflictResolver, confirmUnverified?: (path: string) => Promise<boolean>) {
 	const vault = new FakeVault();
+	const trashFile = vi.spyOn(vault, "trash");
 	const storage = new Map<string, string | null>();
 	const app = {
 		vault,
+		fileManager: { trashFile },
 		loadLocalStorage: (key: string) => storage.get(key) ?? null,
 		saveLocalStorage: (key: string, value: string | null) => {
 			storage.set(key, value);
@@ -449,9 +451,10 @@ function makeEngine(conflictResolver?: ConflictResolver) {
 		log,
 		message => notices.push(message),
 		conflictResolver ?? null,
+		confirmUnverified ?? null,
 	);
 	return {
-		engine, vault, app, seedRemote, seedRemoteBinary, seedRemoteFolder,
+		engine, vault, app, client, trashFile, seedRemote, seedRemoteBinary, seedRemoteFolder,
 		remoteFiles, renameCalls, moveCalls, eventsControl, notices, log, settings,
 	};
 }
@@ -1000,6 +1003,7 @@ describe("conflict merge ask mode", () => {
 				localSize: 5,
 				remoteMtime: T0,
 				remoteSize: 6,
+				integrity: "verified",
 			},
 			d => {
 				decision = d;
@@ -1205,5 +1209,293 @@ describe("v0.6.8 — internal .filen-* files never sync (live wedge bug)", () =>
 		expect(paths.some(p => p.includes("plugins/filen-cloud-sync"))).toBe(false);
 		expect(paths.some(p => p.includes("plugins/filen-sync/"))).toBe(false);
 		expect(paths.some(p => p.includes("plugins/other-plugin"))).toBe(true);
+	});
+});
+
+describe("download integrity before replacement", () => {
+	function seedExisting(h: ReturnType<typeof makeEngine>, localMtime = T0, path = "note.md") {
+		const state = emptyState();
+		state.remoteRootUuid = ROOT;
+		state.files[path] = {
+			localMtime: T0, localSize: 10, remoteUuid: "previous", remoteMtime: T0, remoteSize: 10,
+		};
+		saveState(h.app, state);
+		h.vault.addFile(path, "local data", localMtime);
+		h.seedRemote(path, "downloaded bytes", T0 + 5000);
+		return state.files[path];
+	}
+
+	it.each(["missing-hash", "mismatch"] as const)("keeps existing file and base on %s", async outcome => {
+		const h = makeEngine();
+		const before = seedExisting(h);
+		const download = vi.spyOn(h.client, "downloadFile");
+		if (outcome === "mismatch") download.mockRejectedValue(new DownloadIntegrityError());
+		else download.mockResolvedValue({ data: new ArrayBuffer(16), integrity: outcome });
+
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(1);
+		expect(download).toHaveBeenCalledTimes(1);
+		expect(h.vault.textOf("note.md")).toBe("local data");
+		expect(loadState(h.app).files["note.md"]).toEqual(before);
+		const message = h.log.getEntries().map(e => e.message).join("\n");
+		expect(message).toContain("note.md");
+		expect(message).toMatch(outcome === "mismatch" ? /SHA-512 mismatch/i : /missing|unverified/i);
+	});
+
+	it("accepts a verified replacement and advances its base", async () => {
+		const h = makeEngine();
+		seedExisting(h);
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(0);
+		expect(h.vault.textOf("note.md")).toBe("downloaded bytes");
+		expect(loadState(h.app).files["note.md"]?.remoteUuid).toBe(h.remoteFiles.get("note.md")?.uuid);
+	});
+
+	it("accepts a missing hash at a new path and reports it as unverified", async () => {
+		const h = makeEngine();
+		h.seedRemote("new.md", "new", T0);
+		vi.spyOn(h.client, "downloadFile").mockResolvedValue({
+			data: new TextEncoder().encode("new").buffer, integrity: "missing-hash",
+		});
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(0);
+		expect(h.vault.textOf("new.md")).toBe("new");
+		expect((await h.vault.adapter.stat("new.md"))?.mtime).toBe(T0);
+		expect(loadState(h.app).files["new.md"]?.remoteUuid).toBe(h.remoteFiles.get("new.md")?.uuid);
+		expect(h.log.getEntries().map(e => e.message).join("\n")).toMatch(/unverified.*new\.md|new\.md.*unverified/i);
+	});
+
+	it("protects a config file visible only via the adapter", async () => {
+		const h = makeEngine();
+		h.settings.syncConfigDir = true;
+		const path = ".obsidian/appearance.json";
+		const before = seedExisting(h, T0, path);
+		vi.spyOn(h.client, "downloadFile").mockResolvedValue({ data: new ArrayBuffer(16), integrity: "missing-hash" });
+
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(1);
+		expect(h.vault.textOf(path)).toBe("local data");
+		expect(loadState(h.app).files[path]).toEqual(before);
+	});
+
+	it("keeps an unindexed local file that appears while an automatic download runs", async () => {
+		const h = makeEngine();
+		h.seedRemote("new.md", "new", T0);
+		const lookup = h.vault.getFileByPath.bind(h.vault);
+		vi.spyOn(h.vault, "getFileByPath").mockImplementation(path => path === "new.md" ? null : lookup(path));
+		vi.spyOn(h.client, "downloadFile").mockImplementation(async () => {
+			h.vault.addFile("new.md", "local", T0 + 3000);
+			return { data: new TextEncoder().encode("new").buffer, integrity: "missing-hash" };
+		});
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(1);
+		expect(h.vault.textOf("new.md")).toBe("local");
+		expect(loadState(h.app).files).toEqual({});
+	});
+
+	it("does not trash a conflict loser if staging the verified bytes fails", async () => {
+		const h = makeEngine();
+		h.settings.conflictPolicy = "keep_newer";
+		const before = seedExisting(h, T0 + 3000);
+		vi.spyOn(h.vault.adapter, "writeBinary").mockRejectedValue(new Error("disk full"));
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(1);
+		expect(h.trashFile).not.toHaveBeenCalled();
+		expect(h.vault.textOf("note.md")).toBe("local data");
+		expect(loadState(h.app).files).toEqual({ "note.md": before });
+		expect(h.log.getEntries().map(e => e.message).join("\n")).toMatch(/note\.md.*disk full/);
+	});
+
+	it.each(["keep_newer", "keep_both"] as const)("does not trash or move the local loser before a %s download is verified", async policy => {
+		const h = makeEngine();
+		h.settings.conflictPolicy = policy;
+		const before = seedExisting(h, T0 + 3000);
+		vi.spyOn(h.client, "downloadFile").mockRejectedValue(new DownloadIntegrityError());
+		const rename = vi.spyOn(h.vault, "rename");
+		const upload = vi.spyOn(h.client, "uploadFile");
+
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(1);
+		expect(h.trashFile).not.toHaveBeenCalled();
+		expect(rename).not.toHaveBeenCalled();
+		expect(upload).not.toHaveBeenCalled();
+		expect(h.vault.textOf("note.md")).toBe("local data");
+		expect(loadState(h.app).files).toEqual({ "note.md": before });
+	});
+
+	it.each(["keep_newer", "keep_both"] as const)("keeps %s conflict resolution for verified bytes", async policy => {
+		const h = makeEngine();
+		h.settings.conflictPolicy = policy;
+		seedExisting(h, T0 + 3000);
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(0);
+		expect(h.vault.textOf("note.md")).toBe("downloaded bytes");
+		expect(loadState(h.app).files["note.md"]?.remoteUuid).toBe(h.remoteFiles.get("note.md")?.uuid);
+		if (policy === "keep_newer") {
+			expect(h.trashFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: "note.md" }), true);
+		} else {
+			const copy = conflictPathFor("note.md", T0 + 3000);
+			expect(h.vault.textOf(copy)).toBe("local data");
+			expect(h.remoteFiles.has(copy)).toBe(true);
+		}
+	});
+
+	it("keeps the original and clears staging when canceled before a conflict commit", async () => {
+		const h = makeEngine();
+		h.settings.conflictPolicy = "keep_newer";
+		const before = seedExisting(h, T0 + 3000);
+		let canceled = false;
+		const write = h.vault.adapter.writeBinary;
+		vi.spyOn(h.vault.adapter, "writeBinary").mockImplementation(async (...args) => {
+			await write(...args);
+			canceled = true;
+		});
+		const run = await h.engine.run({ isCancelled: () => canceled });
+		expect(run.status).toBe("aborted");
+		expect(h.trashFile).not.toHaveBeenCalled();
+		expect(h.vault.hasFile("note.md.filen-tmp")).toBe(false);
+		expect(h.vault.textOf("note.md")).toBe("local data");
+		expect(loadState(h.app).files).toEqual({ "note.md": before });
+	});
+
+	it("finishes an in-progress local replacement but skips upload on cancellation", async () => {
+		const h = makeEngine();
+		seedExisting(h, T0 + 3000);
+		let canceled = false;
+		const rename = h.vault.rename.bind(h.vault);
+		vi.spyOn(h.vault, "rename").mockImplementation(async (...args) => {
+			await rename(...args);
+			canceled = true;
+		});
+		const upload = vi.spyOn(h.client, "uploadFile");
+		const run = await h.engine.run({ isCancelled: () => canceled });
+		const copy = conflictPathFor("note.md", T0 + 3000);
+		expect(run.status).toBe("aborted");
+		expect(upload).not.toHaveBeenCalled();
+		expect(h.vault.textOf(copy)).toBe("local data");
+		expect(h.vault.textOf("note.md")).toBe("downloaded bytes");
+		expect(loadState(h.app).files["note.md"]?.remoteUuid).toBe(h.remoteFiles.get("note.md")?.uuid);
+		expect(loadState(h.app).files[copy]).toBeUndefined();
+	});
+
+	it("keeps the local conflict copy and base when the staged write cannot be committed", async () => {
+		const h = makeEngine();
+		const before = seedExisting(h, T0 + 3000);
+		const rename = h.vault.adapter.rename;
+		vi.spyOn(h.vault.adapter, "rename").mockImplementation(async (from, to) => {
+			if (from.endsWith(".filen-tmp")) throw new Error("unable to commit the staged file");
+			await rename(from, to);
+		});
+		const upload = vi.spyOn(h.client, "uploadFile");
+		const run = await h.engine.run();
+		const copy = conflictPathFor("note.md", T0 + 3000);
+		expect(run.opFailures).toBe(1);
+		expect(upload).not.toHaveBeenCalled();
+		expect(h.trashFile).not.toHaveBeenCalled();
+		expect(h.vault.textOf(copy)).toBe("local data");
+		expect(loadState(h.app).files).toEqual({ "note.md": before });
+	});
+
+	it.each([false, true])("manual replacement of an unverified download uses the confirmation result (%s)", async accept => {
+		const approve = vi.fn(async () => accept);
+		const h = makeEngine(undefined, approve);
+		const before = seedExisting(h);
+		const download = vi.spyOn(h.client, "downloadFile").mockResolvedValue({
+			data: new TextEncoder().encode("unverified").buffer, integrity: "missing-hash",
+		});
+		const run = await h.engine.run({ manual: true });
+		expect(approve).toHaveBeenCalledExactlyOnceWith("note.md");
+		expect(download).toHaveBeenCalledTimes(1);
+		expect(run.opFailures).toBe(accept ? 0 : 1);
+		expect(h.vault.textOf("note.md")).toBe(accept ? "unverified" : "local data");
+		if (accept) {
+			expect(loadState(h.app).files["note.md"]?.remoteUuid).toBe(h.remoteFiles.get("note.md")?.uuid);
+		} else {
+			expect(loadState(h.app).files["note.md"]).toEqual(before);
+		}
+	});
+
+	it("preserves a local edit made while the unverified replacement prompt is open", async () => {
+		const h = makeEngine(undefined, async () => {
+			h.vault.addFile("note.md", "new local edit", T0 + 3000);
+			return true;
+		});
+		const before = seedExisting(h);
+		vi.spyOn(h.client, "downloadFile").mockResolvedValue({
+			data: new ArrayBuffer(16), integrity: "missing-hash",
+		});
+		const run = await h.engine.run({ manual: true });
+		expect(run.opFailures).toBe(1);
+		expect(h.vault.textOf("note.md")).toBe("new local edit");
+		expect(loadState(h.app).files["note.md"]).toEqual(before);
+	});
+
+	it("does not prompt or trash when automatic ask-mode encounters an unverified remote winner", async () => {
+		const resolver = vi.fn<ConflictResolver>().mockResolvedValue("keep_remote");
+		const approve = vi.fn(async () => true);
+		const h = makeEngine(resolver, approve);
+		h.settings.conflictResolution = "ask";
+		h.settings.conflictPolicy = "keep_newer";
+		const before = seedExisting(h, T0 + 3000);
+		vi.spyOn(h.client, "downloadFile").mockResolvedValue({ data: new ArrayBuffer(16), integrity: "missing-hash" });
+		const run = await h.engine.run();
+		expect(run.opFailures).toBe(1);
+		expect(approve).not.toHaveBeenCalled();
+		expect(resolver).not.toHaveBeenCalled();
+		expect(h.trashFile).not.toHaveBeenCalled();
+		expect(h.vault.textOf("note.md")).toBe("local data");
+		expect(loadState(h.app).files["note.md"]).toEqual(before);
+	});
+
+	it.each(["skip", "concat", "keep_remote"] as const)("manual unverified conflict decision: %s", async decision => {
+		const resolver = vi.fn<ConflictResolver>().mockResolvedValue(decision);
+		const h = makeEngine(resolver);
+		h.settings.conflictResolution = "ask";
+		h.settings.conflictPolicy = "keep_newer";
+		const before = seedExisting(h, T0 + 3000);
+		const download = vi.spyOn(h.client, "downloadFile").mockResolvedValue({
+			data: new TextEncoder().encode("remote data").buffer, integrity: "missing-hash",
+		});
+		const run = await h.engine.run({ manual: true });
+		expect(run.opFailures).toBe(0);
+		expect(resolver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			integrity: "missing-hash", remoteText: "remote data",
+		}));
+		expect(download).toHaveBeenCalledTimes(1);
+		expect(h.trashFile).toHaveBeenCalledTimes(decision === "keep_remote" ? 1 : 0);
+		if (decision === "concat") expect(h.vault.textOf("note.md")).toBe("local data\n\n---\n\nremote data");
+		if (decision === "keep_remote") expect(h.vault.textOf("note.md")).toBe("remote data");
+		if (decision === "skip") {
+			expect(h.vault.textOf("note.md")).toBe("local data");
+			expect(loadState(h.app).files["note.md"]).toEqual(before);
+		}
+	});
+
+	it("closing the unverified conflict modal skips instead of accepting the remote bytes", async () => {
+		const { ConflictMergeModal } = await import("../src/ui/conflictMerge");
+		const resolve = vi.fn();
+		const modal = new ConflictMergeModal(new (await import("obsidian")).App(), {
+			path: "note.md", localText: "local", remoteText: "remote", localMtime: T0, localSize: 5,
+			remoteMtime: T0 + 1000, remoteSize: 6, integrity: "missing-hash",
+		}, resolve);
+		(modal as unknown as { contentEl: { empty: () => void } }).contentEl = { empty: () => undefined };
+		modal.onClose();
+		expect(resolve).toHaveBeenCalledExactlyOnceWith("skip");
+	});
+
+	it("does not show a mismatched download in the interactive merge", async () => {
+		const resolver = vi.fn<ConflictResolver>().mockResolvedValue("concat");
+		const h = makeEngine(resolver);
+		h.settings.conflictResolution = "ask";
+		h.settings.conflictPolicy = "keep_newer";
+		const before = seedExisting(h, T0 + 3000);
+		vi.spyOn(h.client, "downloadFile").mockRejectedValue(new DownloadIntegrityError());
+
+		await h.engine.run({ manual: true });
+		expect(resolver).not.toHaveBeenCalled();
+		expect(h.trashFile).not.toHaveBeenCalled();
+		expect(h.vault.textOf("note.md")).toBe("local data");
+		expect(loadState(h.app).files).toEqual({ "note.md": before });
+		expect(h.log.getEntries().map(e => e.message).join("\n")).toMatch(/note\.md.*SHA-512 mismatch/i);
 	});
 });

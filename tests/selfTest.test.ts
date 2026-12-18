@@ -63,7 +63,7 @@ function makeMockClient(opts: MockOptions = {}) {
 			if (opts.failStage === "roundtrip") throw new Error("egest exploded");
 			const upload = uploads.get(location.uuid);
 			if (!upload) throw new Error(`unknown uuid ${location.uuid}`);
-			return { data: upload.data.slice(0), verified: true };
+			return { data: upload.data.slice(0), integrity: "verified" };
 		},
 		dirTrash: async (uuid: string) => {
 			if (opts.cleanupThrows) throw new Error("trash exploded");

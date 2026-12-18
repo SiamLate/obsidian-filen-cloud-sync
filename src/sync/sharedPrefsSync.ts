@@ -15,7 +15,7 @@
  *   re-downloads a file this device just wrote.
  */
 
-import type { FilenClient } from "../filen/client";
+import { DownloadIntegrityError, type FilenClient } from "../filen/client";
 import type { StoredCredentials } from "../filen/types";
 import type { FilenSyncSettings } from "../settings";
 import { tryDecodeUtf8, utf8ToBytes } from "../util";
@@ -40,7 +40,7 @@ export interface SharedPrefsSyncDeps {
 	getCredentials: () => StoredCredentials | null;
 	deviceId: () => string;
 	log: SyncLog;
-	/** Notice — remotely-originated applies ONLY, never own uploads. */
+	/** Notice for remote applies or enable failures; never own uploads. */
 	notify: (message: string) => void;
 	/** Test seam — defaults to SHARED_PREFS_UPLOAD_DEBOUNCE_MS. */
 	debounceMs?: number;
@@ -76,8 +76,8 @@ export class SharedPrefsSync {
 	/**
 	 * Toggle off→on: fetch the remote prefs file (full tree scan — the file
 	 * is looked up by name in the sync root) → found+valid: APPLY it; else
-	 * upload the current local prefs as the seed. Returns false when the
-	 * enable flow could not complete (caller reverts the toggle).
+	 * upload the current local prefs as the seed, unless the integrity check fails.
+	 * Returns false when the enable flow cannot complete (caller reverts the toggle).
 	 */
 	async enable(): Promise<boolean> {
 		const credentials = this.deps.getCredentials();
@@ -97,6 +97,10 @@ export class SharedPrefsSync {
 		}
 		const entry = remote.files.get(PREFS_FILE_NAME);
 		const file = entry ? await this.downloadPrefs(entry) : null;
+		if (file === "unverified") {
+			this.deps.notify("Remote shared settings could not be verified — sharing stays off");
+			return false;
+		}
 		if (file) {
 			await this.applyRemote(file);
 		} else {
@@ -155,7 +159,7 @@ export class SharedPrefsSync {
 		// authoritative once downloaded.
 		if (entry.lastModified <= appliedAt) return;
 		const file = await this.downloadPrefs(entry);
-		if (!file) return; // already logged
+		if (!file || file === "unverified") return; // already logged
 		if (file.updatedAt > appliedAt) {
 			await this.applyRemote(file);
 		}
@@ -181,11 +185,11 @@ export class SharedPrefsSync {
 		this.deps.log.info(`shared settings uploaded from ${settings.deviceName}`);
 	}
 
-	/** Download + validate a remote prefs file; null (logged) on any failure. */
-	private async downloadPrefs(entry: RemoteFile): Promise<PrefsFile | null> {
+	/** Download + validate remote prefs; distinguish integrity failure from unreadable prefs. */
+	private async downloadPrefs(entry: RemoteFile): Promise<PrefsFile | "unverified" | null> {
 		let text: string | null = null;
 		try {
-			const { data, verified } = await this.deps.client.downloadFile(
+			const { data, integrity } = await this.deps.client.downloadFile(
 				{
 					uuid: entry.uuid,
 					bucket: entry.bucket,
@@ -195,14 +199,14 @@ export class SharedPrefsSync {
 				entry.key,
 				entry.hash,
 			);
-			if (!verified) {
-				this.deps.log.warn("shared settings: integrity check failed — ignoring remote file");
-				return null;
+			if (integrity !== "verified") {
+				this.deps.log.warn(`shared settings ${PREFS_FILE_NAME}: missing SHA-512 hash — ignoring unverified remote file`);
+				return "unverified";
 			}
 			text = tryDecodeUtf8(data);
 		} catch (e) {
-			this.deps.log.warn(`shared settings download failed: ${e instanceof Error ? e.message : String(e)}`);
-			return null;
+			this.deps.log.warn(`shared settings download failed for ${PREFS_FILE_NAME}: ${e instanceof Error ? e.message : String(e)}`);
+			return e instanceof DownloadIntegrityError ? "unverified" : null;
 		}
 		if (text === null) {
 			this.deps.log.warn("shared settings: remote file is not valid UTF-8 — ignoring");

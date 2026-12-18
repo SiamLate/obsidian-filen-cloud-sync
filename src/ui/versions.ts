@@ -12,6 +12,7 @@ import type { FileMetadata, FileVersionsResponse } from "../filen/types";
 import type { SyncLog } from "../sync/log";
 import { errMsg } from "../sync/engine";
 import { loadState } from "../sync/state";
+import { normalizeVaultPath } from "../util";
 import { ConfirmModal } from "./confirm";
 
 type VersionEntry = FileVersionsResponse["versions"][number];
@@ -35,6 +36,9 @@ function formatSize(bytes: number): string {
 
 export class VersionHistoryModal extends Modal {
 	private resolved: ResolvedVersion[] = [];
+	private readonly path: string;
+	private readonly originalMtime: number;
+	private readonly originalSize: number;
 
 	constructor(
 		app: App,
@@ -46,6 +50,9 @@ export class VersionHistoryModal extends Modal {
 		private readonly isSyncRunning: () => boolean = () => false,
 	) {
 		super(app);
+		this.path = normalizeVaultPath(file.path);
+		this.originalMtime = file.stat.mtime;
+		this.originalSize = file.stat.size;
 	}
 
 	onOpen(): void {
@@ -103,34 +110,57 @@ export class VersionHistoryModal extends Modal {
 	}
 
 	private confirmRestore(version: ResolvedVersion): void {
+		if (!version.metadata) return;
+		const missingHash = version.metadata.hash === undefined || version.metadata.hash === "";
 		const when = new Date(versionMillis(version.entry.timestamp)).toLocaleString();
 		new ConfirmModal(
 			this.app,
 			"Restore this version?",
-			`Replace ${this.file.path} with the version from ${when}? `
-			+ "The restored file gets the current time, so it wins the next sync and "
-			+ "your current content is kept as a Filen version.",
-			"Restore",
-			() => void this.restore(version),
+			`Replace ${this.path} with the version from ${when}? `
+			+ (missingHash ? "This version has no SHA-512 hash. Its chunks will be authenticated, but the complete file cannot be verified. " : "")
+			+ "Unsynced changes to the local file will be lost. "
+			+ "The restored file gets the current time so it can upload on the next sync.",
+			missingHash ? "Restore unverified version" : "Restore",
+			() => void this.restore(version, missingHash),
 		).open();
 	}
 
-	private async restore(version: ResolvedVersion): Promise<void> {
+	private unchangedFile(): TFile | null {
+		const fresh = this.app.vault.getFileByPath(this.path);
+		return fresh === this.file && fresh.stat.mtime === this.originalMtime
+			&& fresh.stat.size === this.originalSize ? fresh : null;
+	}
+
+	private persistLog(): void {
+		try {
+			this.log.persist();
+		} catch {
+			// The in-memory log remains available. A storage error must not
+			// hide or misreport the result of the restore itself.
+		}
+	}
+
+	private reportRestoreFailure(reason: string): void {
+		const message = `version restore failed for ${this.path}: ${reason}`;
+		this.log.error(message);
+		this.persistLog();
+		new Notice(`Filen Vault Sync: ${message}`);
+	}
+
+	private async restore(version: ResolvedVersion, acceptMissingHash = false): Promise<void> {
 		const metadata = version.metadata;
 		if (!metadata) return;
 		if (this.isSyncRunning()) {
-			new Notice("Filen Vault Sync is running — restore after it finishes");
+			this.reportRestoreFailure("sync is running — restore after it finishes");
 			return;
 		}
-		// Stale-file guard: the file may have changed since this modal opened.
-		const fresh = this.app.vault.getFileByPath(this.file.path);
-		if (!fresh || fresh.stat.mtime !== this.file.stat.mtime) {
-			new Notice(`Filen Vault Sync: ${this.file.path} changed since the version list loaded — re-open version history`);
+		if (!this.unchangedFile()) {
+			this.reportRestoreFailure("file changed since the version list loaded — re-open version history");
 			return;
 		}
 		const notice = new Notice("Filen Vault Sync: restoring version…", 0);
 		try {
-			const { data, verified } = await this.client.downloadFile(
+			const { data, integrity } = await this.client.downloadFile(
 				{
 					uuid: version.entry.uuid,
 					bucket: version.entry.bucket,
@@ -140,8 +170,12 @@ export class VersionHistoryModal extends Modal {
 				metadata.key,
 				metadata.hash,
 			);
-			if (!verified) {
-				this.log.warn(`integrity check failed restoring ${this.file.path} — writing anyway (warn only)`);
+			if (integrity === "missing-hash" && !acceptMissingHash) {
+				throw new Error("missing SHA-512 hash; unverified restore was not confirmed");
+			}
+			const fresh = this.unchangedFile();
+			if (!fresh || this.isSyncRunning()) {
+				throw new Error("destination changed or sync started during download — re-open version history");
 			}
 			// mtime = NOW so the restored content wins the next sync and
 			// propagates everywhere as a new version (intentional). Same-second
@@ -149,21 +183,23 @@ export class VersionHistoryModal extends Modal {
 			// the same size, stat-based change detection would see no change and
 			// the restore would never propagate — bump by one second.
 			let mtime = Date.now();
-			const base = loadState(this.app).files[this.file.path];
+			const base = loadState(this.app).files[this.path];
 			if (base && base.localSize === data.byteLength
 				&& Math.floor(mtime / 1000) === Math.floor(base.localMtime / 1000)) {
 				mtime = base.localMtime + 1000;
 			}
 			await this.app.vault.modifyBinary(fresh, data, { mtime });
-			this.log.info(`restored ${this.file.path} from version of ${new Date(versionMillis(version.entry.timestamp)).toLocaleString()}`);
-			notice.hide();
-			new Notice(`Restored ${this.file.path} — run "Sync now" to propagate it everywhere`);
+			if (integrity === "missing-hash") {
+				this.log.warn(`restored unverified version of ${this.path} with explicit confirmation (missing SHA-512 hash)`);
+				this.persistLog();
+			}
+			this.log.info(`restored ${this.path} from version of ${new Date(versionMillis(version.entry.timestamp)).toLocaleString()}`);
+			new Notice(`Restored ${this.path} — run "Sync now" to propagate it everywhere`);
 			this.close();
 		} catch (e) {
+			this.reportRestoreFailure(errMsg(e));
+		} finally {
 			notice.hide();
-			const message = `version restore failed for ${this.file.path}: ${errMsg(e)}`;
-			this.log.error(message);
-			new Notice(`Filen Vault Sync: ${message}`);
 		}
 	}
 

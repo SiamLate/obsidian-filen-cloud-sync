@@ -68,6 +68,18 @@ export class FilenApiError extends Error {
 	}
 }
 
+export class DownloadIntegrityError extends Error {
+	constructor() {
+		super("SHA-512 mismatch");
+		this.name = "DownloadIntegrityError";
+	}
+}
+
+export interface DownloadResult {
+	data: ArrayBuffer;
+	integrity: "verified" | "missing-hash";
+}
+
 export interface UploadResult {
 	uuid: string;
 	chunks: number;
@@ -657,13 +669,13 @@ export class FilenClient {
 		return envelope.data;
 	}
 
-	/** Download + decrypt all chunks, concat, verify SHA-512 (warn only).
+	/** Authenticate each chunk, assemble the file and verify SHA-512 when present.
 	 * `onChunkProgress(done, total)` fires after each chunk completes —
 	 * pool-safe, like uploadFile. */
 	async downloadFile(
 		location: RemoteFileLocation, fileKey: string, expectedHash?: string,
 		onChunkProgress?: (done: number, total: number) => void,
-	): Promise<{ data: ArrayBuffer; verified: boolean }> {
+	): Promise<DownloadResult> {
 		// Index-addressed pool: parts[i] is always chunk i, whatever the
 		// completion order; any chunk failure rejects the whole download.
 		let chunksDone = 0;
@@ -685,13 +697,14 @@ export class FilenClient {
 			out.set(part, offset);
 			offset += part.byteLength;
 		}
-		let verified = true;
-		if (expectedHash && expectedHash.length > 0) {
-			const actual = await sha512Hex(out);
-			verified = actual === expectedHash; // warn only (per the design docs)
+		const missingHash = expectedHash === undefined || expectedHash === "";
+		if (!missingHash && await sha512Hex(out) !== expectedHash) {
+			debugLog("transfer", `download uuid ${location.uuid.slice(0, 8)}… rejected: SHA-512 mismatch`);
+			throw new DownloadIntegrityError();
 		}
-		debugLog("transfer", `download uuid ${location.uuid.slice(0, 8)}… done: ${total} bytes, sha512 ${verified ? "ok" : "MISMATCH"}`);
-		return { data: out.buffer, verified };
+		const integrity = missingHash ? "missing-hash" : "verified";
+		debugLog("transfer", `download uuid ${location.uuid.slice(0, 8)}… done: ${total} bytes, integrity ${integrity}`);
+		return { data: out.buffer, integrity };
 	}
 
 	private async downloadChunk(region: string, bucket: string, uuid: string, index: number): Promise<Uint8Array> {

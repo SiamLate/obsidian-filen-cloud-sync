@@ -306,7 +306,7 @@ export function makeMockClient() {
 			if (!entry) throw new Error(`unknown remote uuid ${location.uuid}`);
 			// v0.6.0 feature C: mock files are single-chunk — one callback.
 			onChunkProgress?.(1, 1);
-			return { data: entry.data.slice(0), verified: true };
+			return { data: entry.data.slice(0), integrity: "verified" };
 		},
 		fileTrash: async (uuid: string) => {
 			mutations.push("fileTrash");

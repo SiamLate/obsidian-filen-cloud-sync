@@ -19,14 +19,13 @@ import { FilenClient } from "./filen/client";
 import type { StoredCredentials } from "./filen/types";
 import { obsidianHttp } from "./http";
 import { defaultSettings, FilenSyncSettings, FilenSyncSettingTab, resolveRemoteFolder } from "./settings";
-import { errMsg, SYNC_PAUSED_MESSAGE, SyncEngine, SyncRunResult } from "./sync/engine";
+import { errMsg, SYNC_PAUSED_MESSAGE, SyncEngine, SyncRunResult, type ConflictResolution } from "./sync/engine";
 import { SyncLog } from "./sync/log";
-import type { MergeDecision } from "./sync/planner";
 import type { SyncDirection } from "./sync/types";
 import { SharedPrefsSync } from "./sync/sharedPrefsSync";
 import { clearDeviceId, clearLog, clearState, loadCredentials, loadDeviceId, loadState } from "./sync/state";
 import { ConfirmModal } from "./ui/confirm";
-import { ConflictMergeModal } from "./ui/conflictMerge";
+import { ConflictMergeModal, UnverifiedDownloadModal } from "./ui/conflictMerge";
 import { ConflictReviewModal } from "./ui/conflictReview";
 import { DashboardDeps, FilenSyncDashboardView, VIEW_TYPE_FILEN_DASHBOARD } from "./ui/dashboard";
 import { DryRunModal } from "./ui/dryRun";
@@ -91,8 +90,11 @@ export default class FilenSyncPlugin extends Plugin {
 			this.syncLog,
 			message => this.friendlyNotice(message),
 			// v0.4.0 feature E: ask-mode conflicts pause the run on this modal.
-			request => new Promise<MergeDecision>(resolve => {
+			request => new Promise<ConflictResolution>(resolve => {
 				new ConflictMergeModal(this.app, request, resolve).open();
+			}),
+			path => new Promise<boolean>(resolve => {
+				new UnverifiedDownloadModal(this.app, path, resolve).open();
 			}),
 		);
 
@@ -768,7 +770,7 @@ export default class FilenSyncPlugin extends Plugin {
 				// Auto runs: surface a Notice only on the ok→error transition
 				// (rate-limited, not every failing run); status bar always updates.
 				if (previousStatus !== "error") this.friendlyNotice(result.message, "Filen Vault Sync failed");
-			} else if (!options.manual && result.plan) {
+			} else if (!options.manual && result.plan && (result.opFailures ?? 0) === 0) {
 				// v0.8.0 feature 2: opt-in background-change notice — ONE line
 				// composed from the plan counts; empty/error runs stay silent.
 				const backgroundMessage = backgroundChangeNotice({

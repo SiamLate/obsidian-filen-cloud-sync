@@ -2,13 +2,12 @@
  * Conflict merge modal (v0.4.0 feature E, "ask" mode): side-by-side LOCAL vs
  * REMOTE view of a text conflict with line-diff highlighting (self-contained
  * Myers LCS from util.ts — purely visual; with no base content there is NO
- * auto-merge). The engine awaits the decision promise; closing via the close button/Esc
- * resolves as "Keep both" — the never-data-lossy default policy behavior.
+ * auto-merge). Closing via the close button/Esc uses the existing policy for
+ * verified downloads and skips unverified conflicts without consent.
  */
 
 import { App, Modal, Setting } from "obsidian";
-import type { ConflictPromptRequest } from "../sync/engine";
-import type { MergeDecision } from "../sync/planner";
+import type { ConflictPromptRequest, ConflictResolution } from "../sync/engine";
 import { diffLines, formatBytes, formatLogTime } from "../util";
 
 /** Rendering cap for pathological files (diff itself has a fallback too). */
@@ -20,7 +19,7 @@ export class ConflictMergeModal extends Modal {
 	constructor(
 		app: App,
 		private readonly request: ConflictPromptRequest,
-		private readonly resolve: (decision: MergeDecision) => void,
+		private readonly resolve: (decision: ConflictResolution) => void,
 	) {
 		super(app);
 	}
@@ -28,6 +27,14 @@ export class ConflictMergeModal extends Modal {
 	onOpen(): void {
 		this.setTitle("Resolve conflict");
 		const body = this.contentEl.createDiv({ cls: "filen-cloud-sync-merge" });
+		const unverified = this.request.integrity === "missing-hash";
+		if (unverified) {
+			body.createEl("p").setText(
+				"The Filen copy has no SHA-512 hash and is unverified. Keeping the remote copy, "
+				+ "applying your conflict policy, or concatenating may replace the local file using this copy. "
+				+ "Close this dialog to leave both sides unchanged.",
+			);
+		}
 
 		const header = body.createDiv({ cls: "filen-cloud-sync-merge-header" });
 		header.createDiv({ cls: "filen-cloud-sync-merge-path" }).setText(this.request.path);
@@ -86,17 +93,17 @@ export class ConflictMergeModal extends Modal {
 				.setButtonText("Keep local")
 				.onClick(() => this.choose("keep_local")))
 			.addButton(button => button
-				.setButtonText("Keep remote")
+				.setButtonText(unverified ? "Keep unverified remote" : "Keep remote")
 				.onClick(() => this.choose("keep_remote")))
 			.addButton(button => button
-				.setButtonText("Keep both")
+				.setButtonText(unverified ? "Apply conflict policy" : "Keep both")
 				.onClick(() => this.choose("keep_both")))
 			.addButton(button => button
-				.setButtonText("Concatenate")
+				.setButtonText(unverified ? "Concatenate with unverified copy" : "Concatenate")
 				.onClick(() => this.choose("concat")));
 	}
 
-	private choose(decision: MergeDecision): void {
+	private choose(decision: ConflictResolution): void {
 		if (this.resolved) return;
 		this.resolved = true;
 		this.resolve(decision);
@@ -104,11 +111,38 @@ export class ConflictMergeModal extends Modal {
 	}
 
 	onClose(): void {
-		// Close button / Esc without a choice = Keep both (never data-lossy).
 		if (!this.resolved) {
 			this.resolved = true;
-			this.resolve("keep_both");
+			this.resolve(this.request.integrity === "missing-hash" ? "skip" : "keep_both");
 		}
+		this.contentEl.empty();
+	}
+}
+
+/** Manual replacement outside the text merge view (normal, binary, config, etc.). */
+export class UnverifiedDownloadModal extends Modal {
+	private accepted = false;
+
+	constructor(app: App, private readonly path: string, private readonly resolve: (accepted: boolean) => void) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle("Replace with an unverified download?");
+		this.contentEl.createEl("p").setText(
+			`Filen did not provide a SHA-512 hash for ${this.path}. Its bytes could not be verified against a file hash. `
+			+ "Replace the local copy anyway?",
+		);
+		new Setting(this.contentEl)
+			.addButton(button => button.setButtonText("Cancel").onClick(() => this.close()))
+			.addButton(button => button.setButtonText("Replace with unverified copy").setDestructive().onClick(() => {
+				this.accepted = true;
+				this.close();
+			}));
+	}
+
+	onClose(): void {
+		this.resolve(this.accepted);
 		this.contentEl.empty();
 	}
 }

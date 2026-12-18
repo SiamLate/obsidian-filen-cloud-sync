@@ -5,7 +5,7 @@
 
 import { createHash, pbkdf2Sync } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { FilenClient } from "../src/filen/client";
+import { DownloadIntegrityError, FilenClient } from "../src/filen/client";
 import { decMeta, deriveAuthV3, encMeta, encryptChunk, generateFileKey } from "../src/filen/crypto";
 import type { HttpFn, HttpRequest, StoredCredentials } from "../src/filen/types";
 import { utf8ToBytes } from "../src/util";
@@ -597,6 +597,25 @@ describe("parallel chunk transfers (v0.4.0 feature C)", () => {
 		expect(calls).toEqual([]);
 	});
 
+	it("returns missing-hash only after authenticating the chunks, and rejects a hash mismatch", async () => {
+		const fileKey = generateFileKey();
+		const bytes = new Uint8Array([1, 2, 3]);
+		const encoded = await encryptChunk(fileKey, bytes);
+		const arrayBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+		const client = new FilenClient(async () => ({ status: 200, headers: {}, json: null, text: "", arrayBuffer }));
+		client.setCredentials(credentials);
+		const location = { uuid: "file-uuid", bucket: "b", region: "r", chunks: 1 };
+		for (const missing of [undefined, ""]) {
+			const result = await client.downloadFile(location, fileKey, missing);
+			expect(result.integrity).toBe("missing-hash");
+			expect(new Uint8Array(result.data)).toEqual(bytes);
+		}
+		await expect(client.downloadFile(location, fileKey, "0".repeat(128)))
+			.rejects.toBeInstanceOf(DownloadIntegrityError);
+		await expect(client.downloadFile(location, generateFileKey()))
+			.rejects.toThrow("chunk decryption failed");
+	});
+
 	it("download: onChunkProgress fires exactly once per chunk, ending at (total, total)", async () => {
 		const fileKey = generateFileKey();
 		const chunkCount = 5;
@@ -685,7 +704,7 @@ describe("parallel chunk transfers (v0.4.0 feature C)", () => {
 		};
 		const client = new FilenClient(http);
 		client.setCredentials(credentials);
-		const { data, verified } = await client.downloadFile(
+		const { data, integrity } = await client.downloadFile(
 			{ uuid: "file-uuid", bucket: "b", region: "r", chunks: chunkCount },
 			fileKey,
 			expectedHash,
@@ -693,7 +712,7 @@ describe("parallel chunk transfers (v0.4.0 feature C)", () => {
 		expect(maxInflight).toBeGreaterThan(1);
 		expect(maxInflight).toBeLessThanOrEqual(3);
 		expect(new Uint8Array(data)).toEqual(expected);
-		expect(verified).toBe(true);
+		expect(integrity).toBe("verified");
 	});
 });
 
