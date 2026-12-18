@@ -18,13 +18,16 @@ export interface LocalTree {
 	/** Paths skipped during scan, with reason (for logging/notice). */
 	skipped: Array<{ path: string; reason: string }>;
 	/**
-	 * Files that EXIST in the vault but were excluded from the scan (ignore
-	 * pattern, dotfile toggle, size limit, reserved name, case-collision
-	 * loser, …). The planner must suppress ALL ops for these paths —
+	 * Files or folders that EXIST in the vault but were excluded from the
+	 * scan (ignore pattern, dotfile toggle, size limit, reserved name,
+	 * case-collision loser, …). The planner suppresses ops at these paths
+	 * and under them (matched on path boundaries) —
 	 * "ignored" must never be read as "deleted" — and must not prune their
 	 * parent folders. Their base records stay untouched.
 	 */
 	excluded: Set<string>;
+	/** Paths not confirmed by the scan (a directory protects its subtree). */
+	unverifiedPaths?: Set<string>;
 	/** Case-insensitive collision groups (winner first). */
 	collisions: string[][];
 }
@@ -194,6 +197,12 @@ export interface PlannerOptions {
 	 * here or on other devices (v0.4.0 review M3).
 	 */
 	protectPath?: (path: string) => boolean;
+	/** Shared user exclusion rules; does not include selective config protection. */
+	excludePath?: (path: string, isDir: boolean) => boolean;
+	/** Incomplete remote inventory: do not infer remote absence or prune folders. */
+	uncertainRemoteInventory?: boolean;
+	/** Cached remote inventory is not proof of folder contents on either side. */
+	skipFolderPruning?: boolean;
 	/**
 	 * v0.4.0 feature D: set when the remote tree came from the events cache
 	 * rather than a fresh dir/tree — remote-folder pruning (trashRemoteDir)

@@ -21,7 +21,7 @@ import {
 	wholeSeconds,
 } from "../util";
 import type { FilenSyncSettings } from "../settings";
-import { allowlistAllows, scanLocalVault } from "./localScan";
+import { allowlistAllows, loadPathExclusions, scanLocalVault, type PathExclusion } from "./localScan";
 import { SyncLog } from "./log";
 import { MergeDecision, mergeDecisionOps, planSync } from "./planner";
 import { scanRemote } from "./remoteScan";
@@ -306,8 +306,20 @@ export class SyncEngine {
 
 		const settings = this.getSettings();
 
-		// Scan both sides.
-		const local = await scanLocalVault(this.vault, settings);
+		// Read the rule snapshot before scanning either side. Proceeding without
+		// an unreadable .filenignore could expose protected paths to deletion.
+		let pathExclusion: PathExclusion;
+		let local: LocalTree;
+		try {
+			pathExclusion = await loadPathExclusions(this.vault, settings);
+			local = await scanLocalVault(this.vault, settings, pathExclusion);
+		} catch (e) {
+			const message = `local scan or .filenignore read failed: ${errMsg(e)}`;
+			this.log.error(message);
+			this.log.persist();
+			if (options.manual) this.notify(message);
+			return { status: "error", message };
+		}
 		// excluded is the authoritative count — every skipped path also lands
 		// in excluded, so summing both double-counts (review m5).
 		const skippedCount = local.excluded.size;
@@ -322,6 +334,7 @@ export class SyncEngine {
 		// failed probe NEVER trusts silence — it forces a full fetch too.
 		let remote: RemoteTree;
 		let remoteFromCache = false;
+		let uncertainRemoteInventory = false;
 		const treeCache = this.state.remoteTreeCache ?? null;
 		const fastPoll = settings.fastRemotePolling && !options.manual;
 		let probeEvents: UserEvent[] | null = null;
@@ -346,7 +359,7 @@ export class SyncEngine {
 			this.log.info(
 				`remote scan: no events since watermark — using cached tree `
 				+ `(${remote.files.size} files / ${remote.folders.size} folders, ${ageMinutes} min old; `
-				+ "remote-folder pruning skipped)",
+				+ "folder pruning skipped)",
 			);
 		} else {
 			// Watermark is anchored at fetch START — a remote event landing
@@ -356,6 +369,7 @@ export class SyncEngine {
 			try {
 				const scan = await scanRemote(this.client, credentials.syncRootUuid, loadDeviceId(this.app));
 				remote = scan.tree;
+				uncertainRemoteInventory = scan.skipped.length > 0;
 				for (const skipped of scan.skipped) {
 					this.log.warn(`remote skipped ${skipped.path}: ${skipped.reason}`);
 				}
@@ -370,11 +384,11 @@ export class SyncEngine {
 			const watermark = probeEvents && probeEvents.length > 0
 				? Math.max(...probeEvents.map(event => eventTimestampMs(event.timestamp)))
 				: fetchStartedAt;
-			this.state.remoteTreeCache = remoteTreeToCache(remote, Date.now(), watermark);
+			this.state.remoteTreeCache = uncertainRemoteInventory ? null : remoteTreeToCache(remote, Date.now(), watermark);
 			this.memoryTreeCache = this.state.remoteTreeCache;
 			if (fastPoll) {
 				const probe = probeEvents === null ? "probe failed" : `${probeEvents.length} event(s)`;
-				this.log.info(`remote scan: full dir tree fetched (${probe}; cache rebuilt)`);
+				this.log.info(`remote scan: full dir tree fetched (${probe}; ${uncertainRemoteInventory ? "incomplete inventory; cache not saved" : "cache rebuilt"})`);
 			}
 		}
 		this.remoteFolderCache = new Map(remote.folders);
@@ -435,12 +449,25 @@ export class SyncEngine {
 			ignoredFolders: settings.ignoredFolders,
 			configDir: this.vault.configDir,
 			protectPath: (path: string) => this.protectConfigPath(path),
-			skipRemoteFolderPrune: remoteFromCache,
+			skipFolderPruning: remoteFromCache,
+			uncertainRemoteInventory,
+			excludePath: (path: string, isDir: boolean) => pathExclusion(path, isDir) !== null,
 			// v0.7.1 feature A: a one-time override wins for THIS run only —
 			// `settings` is never written back.
 			syncDirection: options.direction ?? settings.syncDirection,
 		};
 		let plan = planSync(local, remote, this.base, plannerOptions);
+		// The vault index can omit hidden or unindexed entries. Check the
+		// planned candidates against the adapter before exposing the plan.
+		// A replan can reveal another candidate (e.g. after a rename is
+		// suppressed), so check each candidate once until the plan is stable.
+		const checkedPrunes = new Set<string>();
+		for (;;) {
+			const unverified = await this.verifyLocalPruneInventory(plan, local, checkedPrunes);
+			if (unverified.size === 0) break;
+			local.unverifiedPaths = new Set([...(local.unverifiedPaths ?? []), ...unverified]);
+			plan = planSync(local, remote, this.base, plannerOptions);
+		}
 		let guardWouldAbort = false;
 		if (options.dryRun && plan.aborted && (plan.abortReason ?? "").startsWith("mass-change guard")) {
 			// Dry run: the guard must NOT abort — flag that it WOULD trip and
@@ -1051,33 +1078,68 @@ export class SyncEngine {
 		}
 	}
 
+	private async verifyLocalPruneInventory(plan: SyncPlan, local: LocalTree, checked: Set<string>): Promise<Set<string>> {
+		const candidates = plan.ops.filter(({ kind, path }) => {
+			if (kind !== "trashLocalDir" && kind !== "trashRemoteDir") return false;
+			const key = `${kind}:${path}`;
+			if (checked.has(key)) return false;
+			checked.add(key);
+			return true;
+		});
+		const unverified = new Set<string>();
+		await mapPool(candidates, 3, async ({ kind, path }) => {
+			try {
+				if (kind === "trashRemoteDir") {
+					// Confirm that the counterpart really is absent, even on
+					// adapters that hide some entries from Obsidian's index.
+					if (await this.vault.adapter.exists(path)) unverified.add(path);
+					return;
+				}
+				const { files, folders } = await this.vault.adapter.list(path);
+				for (const [entries, scanned] of [[files, local.files], [folders, local.folders]] as const) {
+					for (const entry of entries) {
+						const normalized = normalizeVaultPath(entry);
+						if (!scanned.has(normalized)) unverified.add(normalized);
+					}
+				}
+			} catch (e) {
+				unverified.add(path);
+				this.log.warn(`cannot verify local folder ${path}: ${errMsg(e)}`);
+			}
+		});
+		return unverified;
+	}
+
 	private async opTrashRemoteDir(op: SyncOp): Promise<void> {
 		const uuid = this.remoteFolderCache.get(op.path);
-		if (uuid) {
-			await this.client.dirTrash(uuid);
-			this.remoteFolderCache.delete(op.path);
-			this.dropRemoteTreeCache();
+		if (!uuid || op.path === "") return;
+		// Use a fresh, uncached subtree after file ops. Inspect raw rows so a
+		// skipped/unreadable file cannot accidentally make it look empty.
+		const tree = await this.client.dirTree(uuid, loadDeviceId(this.app));
+		if (tree.files.length !== 0 || tree.folders.length !== 1 || tree.folders[0]?.[0] !== uuid) {
+			throw new Error("folder is not empty or its contents could not be verified");
 		}
+		if (this.runCancelled()) return;
+		await this.client.dirTrash(uuid);
+		this.remoteFolderCache.delete(op.path);
+		this.dropRemoteTreeCache();
 		this.log.info(`Deleted folder ${op.path} on Filen (moved to trash)`);
 	}
 
 	private async opTrashLocalDir(op: SyncOp): Promise<void> {
-		if (this.isConfig(op.path)) {
-			if (await this.vault.adapter.exists(op.path)) {
-				try {
-					const trashed = await this.vault.adapter.trashSystem(op.path);
-					if (!trashed) await this.vault.adapter.trashLocal(op.path);
-				} catch {
-					await this.vault.adapter.trashLocal(op.path);
-				}
-			}
-			this.log.info(`Deleted folder ${op.path} on this device (moved to trash)`);
-			return;
+		if (op.path === "") return;
+		const adapter = this.vault.adapter;
+		const stat = await adapter.stat(op.path);
+		if (!stat) return;
+		if (stat.type !== "folder") throw new Error("path is no longer a folder");
+		const listing = await adapter.list(op.path);
+		if (listing.files.length > 0 || listing.folders.length > 0) {
+			throw new Error("folder is not empty");
 		}
-		const folder = this.vault.getFolderByPath(op.path);
-		if (folder) {
-			await this.app.fileManager.trashFile(folder);
-		}
+		if (this.runCancelled()) return;
+		// Ensure this is recoverable even if the user's deletion preference
+		// is permanent deletion. This also handles adapter-only config dirs.
+		await adapter.trashLocal(op.path);
 		this.log.info(`Deleted folder ${op.path} on this device (moved to trash)`);
 	}
 

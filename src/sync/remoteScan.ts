@@ -42,6 +42,9 @@ export async function buildRemoteTree(
 	syncRootUuid: string,
 ): Promise<RemoteScanResult> {
 	const skipped: Array<{ path: string; reason: string }> = [];
+	if (!raw.folders.some(([uuid]) => uuid === syncRootUuid)) {
+		skipped.push({ path: syncRootUuid, reason: "remote tree did not identify its root folder" });
+	}
 
 	// uuid → { name, parent }
 	const folderInfo = new Map<string, { name: string; parent: string }>();
@@ -93,8 +96,12 @@ export async function buildRemoteTree(
 	folders.set("", syncRootUuid);
 	for (const uuid of folderInfo.keys()) {
 		const path = resolveFolder(uuid);
-		if (path === null) continue;
+		if (path === null) {
+			skipped.push({ path: uuid, reason: "unresolvable parent folder" });
+			continue;
+		}
 		if (!folders.has(path)) folders.set(path, uuid);
+		else if (folders.get(path) !== uuid) skipped.push({ path, reason: "duplicate remote folder path" });
 	}
 
 	const files = new Map<string, RemoteFile>();
@@ -138,12 +145,18 @@ export async function buildRemoteTree(
 			}
 			throw e;
 		}
-		if (files.has(file.path)) continue; // case-insensitive first wins (exact dup path)
+		if (files.has(file.path)) {
+			skipped.push({ path: file.path, reason: "duplicate remote file path" });
+			continue;
+		}
 		files.set(file.path, file);
 		allPaths.push(file.path);
 	}
 
 	// Case-insensitive collisions (differing only by case): first wins.
+	for (const group of detectCaseCollisions([...folders.keys()])) {
+		skipped.push({ path: group[0] as string, reason: "case-insensitive remote folder collision" });
+	}
 	const collisions = detectCaseCollisions(allPaths);
 	for (const group of collisions) {
 		for (let i = 1; i < group.length; i++) {

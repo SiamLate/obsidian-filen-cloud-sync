@@ -41,7 +41,7 @@ export class FakeVault {
 
 	readonly adapter = {
 		exists: async (path: string) => this.contents.has(path) || this.folderSet.has(path),
-		read: async () => "",
+		read: async (path: string) => this.textOf(path),
 		readBinary: async (path: string) => {
 			const entry = this.contents.get(path);
 			if (!entry) throw new Error(`no such file: ${path}`);
@@ -220,6 +220,13 @@ export function makeMockClient() {
 	const mutations: string[] = [];
 
 	const folderPathOf = (uuid: string): string => folderInfo.get(uuid)?.path ?? "";
+	const subtree = (uuid: string): Set<string> => {
+		const root = folderInfo.get(uuid);
+		if (!root) return new Set();
+		return new Set([...folderInfo.entries()]
+			.filter(([, info]) => root.path === "" || info.path === root.path || info.path.startsWith(`${root.path}/`))
+			.map(([id]) => id));
+	};
 
 	/** Register folder entries for each segment of a DIR path; → leaf uuid. */
 	const ensureFolderChain = (path: string): string => {
@@ -250,12 +257,13 @@ export function makeMockClient() {
 			if (eventsError) throw eventsError;
 			return { events: eventsToReturn };
 		},
-		dirTree: async () => {
+		dirTree: async (root: string) => {
 			dirTreeCalls++;
+			const scoped = subtree(root);
 			return {
-				folders: [...folderInfo.entries()].map(([uuid, info]) =>
-					uuid === ROOT ? [ROOT, "default", "base"] : [uuid, `enc:${info.path}`, info.parent]),
-				files: [...remoteFiles.values()].map(f => [
+				folders: [...folderInfo.entries()].filter(([uuid]) => scoped.has(uuid)).map(([uuid, info]) =>
+					uuid === root ? [root, "default", "base"] : [uuid, `enc:${info.path}`, info.parent]),
+				files: [...remoteFiles.values()].filter(f => scoped.has(f.parent)).map(f => [
 					f.uuid, "bucket", "region", 1, f.parent, `enc:${f.uuid}`, 2, 0,
 				]),
 			};
@@ -351,8 +359,14 @@ export function makeMockClient() {
 			});
 			return uuid;
 		},
-		dirTrash: async () => {
+		dirTrash: async (uuid: string) => {
 			mutations.push("dirTrash");
+			const scoped = subtree(uuid);
+			// Folder trash also moves every descendant to trash.
+			for (const [path, entry] of remoteFiles) {
+				if (scoped.has(entry.parent)) remoteFiles.delete(path);
+			}
+			for (const id of scoped) folderInfo.delete(id);
 		},
 	};
 
@@ -441,6 +455,7 @@ export function makeEngine(conflictResolver?: ConflictResolver) {
 		massChangeAbortPercent: 100,
 		excludeDotFiles: true,
 		ignorePatterns: "",
+		ignoredFolders: [],
 		skipLargeFiles: true,
 		skipSizeLargerThanMB: 50,
 		syncConfigDir: false,
@@ -464,7 +479,7 @@ export function makeEngine(conflictResolver?: ConflictResolver) {
 		conflictResolver ?? null,
 	);
 	return {
-		engine, vault, app, seedRemote, seedRemoteBinary, seedRemoteFolder,
+		engine, vault, app, client, seedRemote, seedRemoteBinary, seedRemoteFolder,
 		remoteFiles, renameCalls, moveCalls, eventsControl, mutations, notices, log, settings,
 	};
 }

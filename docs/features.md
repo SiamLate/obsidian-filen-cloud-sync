@@ -104,6 +104,23 @@ regular run uses your default again. The empty-source hard guard applies
 to one-time runs identically: a one-time push with an empty vault and a
 non-empty cloud still aborts instead of wiping the remote.
 
+## Exclusions and folder cleanup
+
+**Ignored folders**, **Ignore patterns**, rules in the root `.filenignore`,
+and **Exclude dot files** apply on this device and on Filen, including paths
+that exist on only one side. Excluding a path does not delete it or forget
+its last sync state. Removing the exclusion lets the next sync reconcile it
+normally. A pattern exception can re-include a file only if no ancestor
+folder is itself excluded.
+
+Folder cleanup runs deepest first and never removes a parent as a shortcut
+for removing its contents. Protected or unverified descendants block folder
+removal. Before moving a folder to trash, the plugin checks again that it is
+empty; if a child could not be removed, its parent stays in place. The dry-run
+preview lists eligible folder removals, and the mass-change guard counts a
+file only once even if both the file and its parent folder are scheduled for
+removal.
+
 ## Pause syncing
 
 **Settings → Filen Vault Sync → Pause syncing**, or the **Pause** button
@@ -296,10 +313,9 @@ instead. Safety rails:
 - A failed probe **never** trusts silence — it falls back to a full scan.
 - Manual **Sync now** runs always scan in full.
 - A cache older than 30 minutes is always refreshed.
-- While a cached tree is in use, **remote-folder cleanup (pruning) is
-  skipped entirely** — cheap insurance against pruning a folder the stale
-  cache doesn't know about. File-level logic is unchanged, and the three-way
-  base plus trash-only deletes bound the blast radius in any case.
+- While a cached tree is in use, **folder cleanup (pruning) is skipped on
+  both sides**. File-level logic still runs; the cached tree is not trusted
+  to establish folder contents or counterpart absence for pruning.
 
 ## Conflict merge view (ask mode)
 
@@ -490,7 +506,7 @@ again for daily use.
 - **The events cache can be up to 30 minutes stale.** Fast remote polling
   reuses a cached remote tree while Filen's events feed is quiet. If the
   feed itself ever misses a change, the cache is at most 30 minutes old, a
-  failed probe forces a full scan, remote-folder pruning is skipped for
+  failed probe forces a full scan, folder pruning is skipped on both sides for
   cached trees, and manual syncs always scan in full — plus the three-way
   base and trash-only deletes bound any mistake.
 - **No automatic content merge.** Conflicts between text files can be

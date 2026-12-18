@@ -62,7 +62,16 @@ fo?der/*.md
 	it("dir-only rules cover contents", () => {
 		expect(matchesIgnore(rules, "build/out.js")).toBe(true);
 		expect(matchesIgnore(rules, "build", true)).toBe(true);
+		expect(matchesIgnore(rules, "build")).toBe(false);
 		expect(matchesIgnore(rules, "src/build", true)).toBe(true);
+	});
+
+	it("directory-only wildcards and exceptions do not match root files", () => {
+		expect(matchesIgnore("*/", "draft.tmp")).toBe(false);
+		expect(matchesIgnore("*/", "folder", true)).toBe(true);
+		expect(matchesIgnore("*/", "folder/draft.tmp")).toBe(true);
+		expect(matchesIgnore("*.tmp\n!*/", "draft.tmp")).toBe(true);
+		expect(matchesIgnore("*.tmp\n!*/", "folder/draft.tmp")).toBe(false);
 	});
 
 	it("** crosses directories", () => {

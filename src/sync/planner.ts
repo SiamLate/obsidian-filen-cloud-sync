@@ -50,7 +50,7 @@ function equalByHash(local: LocalFile, remote: RemoteFile, opts: PlannerOptions)
 interface FileDecision {
 	ops: SyncOp[];
 	conflict?: { path: string; policy: "keep_both" | "keep_newer"; winner: "local" | "remote" };
-	/** counted towards the mass-change guard. */
+	/** Classifies decisions for the mass-change guard, which deduplicates op paths. */
 	deletes: number;
 	modifies: number;
 }
@@ -336,6 +336,20 @@ function isIgnored(path: string, ignored: string[]): boolean {
 	return ignored.some(prefix => pathAtOrUnder(prefix, path));
 }
 
+function pathIsProtected(
+	path: string, isDir: boolean, local: LocalTree, opts: PlannerOptions, ignored: string[],
+): boolean {
+	if (isIgnored(path, ignored) || opts.protectPath?.(path) || local.unverifiedPaths?.has("")) return true;
+	// protectPath is deliberately checked only on the entry itself. A config
+	// ancestor can be out of scope while a specifically allowlisted child is in.
+	const excluded = (p: string, dir: boolean): boolean =>
+		(!p.includes("/") && p.startsWith(".filen-"))
+		|| local.excluded.has(p)
+		|| !!local.unverifiedPaths?.has(p)
+		|| !!opts.excludePath?.(p, dir);
+	return excluded(path, isDir) || parentChains(path).some(parent => excluded(parent, true));
+}
+
 export interface DetectedRename {
 	fromPath: string;
 	toPath: string;
@@ -359,15 +373,14 @@ export function detectRenames(
 	remote: RemoteTree,
 	base: Map<string, BaseRecord>,
 	opts: PlannerOptions,
-	ignored: string[] = [],
+	ignored: string[] = ignoredPrefixes(opts),
 ): DetectedRename[] {
 	const hashes = opts.localHashes;
 	if (!hashes || hashes.size === 0) return [];
 
 	const sources: Array<{ path: string; remote: RemoteFile }> = [];
 	for (const [path, record] of base) {
-		if (local.files.has(path) || local.excluded.has(path)) continue;
-		if ((isIgnored(path, ignored) || opts.protectPath?.(path))) continue;
+		if (local.files.has(path) || pathIsProtected(path, false, local, opts, ignored)) continue;
 		const remoteFile = remote.files.get(path);
 		if (!remoteFile || remoteFile.uuid !== record.remoteUuid) continue;
 		if (!remoteFile.hash || remoteFile.hash.length === 0) continue;
@@ -378,7 +391,7 @@ export function detectRenames(
 	const targets: LocalFile[] = [];
 	for (const [path, localFile] of local.files) {
 		if (base.has(path) || remote.files.has(path)) continue;
-		if ((isIgnored(path, ignored) || opts.protectPath?.(path))) continue;
+		if (pathIsProtected(path, false, local, opts, ignored)) continue;
 		targets.push(localFile);
 	}
 	if (targets.length === 0) return [];
@@ -421,6 +434,61 @@ export function detectRenames(
 	return out;
 }
 
+function addParents(paths: Set<string>, path: string): void {
+	for (const p of parentChains(path)) paths.add(p);
+}
+
+function addPathAndParents(paths: Set<string>, path: string): void {
+	if (path === "") return; // the sync root is never a folder operation
+	paths.add(path);
+	addParents(paths, path);
+}
+
+/** Retain inferred ancestors too, even if a scan has no explicit folder entry. */
+function actualFolders(folders: Iterable<string>, files: Iterable<string>): Set<string> {
+	const paths = new Set<string>();
+	for (const folder of folders) addPathAndParents(paths, folder);
+	for (const file of files) addParents(paths, file);
+	return paths;
+}
+
+function planFolderPrunes(
+	kind: "trashLocalDir" | "trashRemoteDir",
+	dirs: Set<string>,
+	files: Iterable<string>,
+	hasFolder: (path: string) => boolean,
+	baseDirs: Set<string>,
+	counterpart: Set<string>,
+	additions: Set<string>,
+	removals: Set<string>,
+	protectedParents: Set<string>,
+	isProtected: (path: string, isDir: boolean) => boolean,
+	plan: SyncPlan,
+	affectedFiles: Set<string>,
+): Set<string> {
+	const blocked = new Set(protectedParents);
+	for (const file of files) {
+		if (!removals.has(file) || isProtected(file, false)) addParents(blocked, file);
+	}
+
+	const pruned = new Set<string>();
+	for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+		if (!hasFolder(dir) || !baseDirs.has(dir) || counterpart.has(dir)
+			|| additions.has(dir) || blocked.has(dir) || isProtected(dir, true)) {
+			// A parent must never implicitly delete a child folder that would
+			// not itself be safe to prune (including untracked empty dirs).
+			addParents(blocked, dir);
+			continue;
+		}
+		pruned.add(dir);
+		plan.ops.push({ kind, path: dir });
+	}
+	for (const file of removals) {
+		if (parentChains(file).some(dir => pruned.has(dir))) affectedFiles.add(file);
+	}
+	return pruned;
+}
+
 export function planSync(
 	local: LocalTree,
 	remote: RemoteTree,
@@ -429,10 +497,17 @@ export function planSync(
 ): SyncPlan {
 	const plan = emptyPlan();
 	const direction = opts.syncDirection ?? "twoWay";
+	const ignored = ignoredPrefixes(opts);
+	const isProtected = (path: string, isDir: boolean): boolean =>
+		pathIsProtected(path, isDir, local, opts, ignored);
 
+	// Eligible files define the sync scope; keep both raw inventories for
+	// folder safety. Exclusions leave the base intact, not "missing".
+	const localFiles = [...local.files.keys()].filter(p => !isProtected(p, false));
+	const remoteFiles = [...remote.files.keys()].filter(p => !isProtected(p, false));
 	const baseEmpty = base.size === 0;
-	const localEmpty = local.files.size === 0;
-	const remoteEmpty = remote.files.size === 0;
+	const localEmpty = localFiles.length === 0;
+	const remoteEmpty = remoteFiles.length === 0;
 
 	/* ---- empty-source hard guard (v0.7.0, data-loss prevention) ---- */
 	// A mirror run whose SOURCE side is empty would wipe the non-empty
@@ -459,15 +534,10 @@ export function planSync(
 	else if (baseEmpty && !localEmpty && remoteEmpty) plan.seedMode = "upload-all";
 	else if (baseEmpty && !localEmpty && !remoteEmpty) plan.seedMode = "both-nonempty";
 
-	/* ---- ignored folders (feature A): skip EVERYTHING at/under them ---- */
-	// No op generation and NO base record cleanup for ignored prefixes, so
-	// un-ignoring later resumes cleanly from intact base records.
-	const ignored = ignoredPrefixes(opts);
-
 	/* ---- rename detection (feature D, conservative hash-matched) ---- */
 	// v0.7.0: pull suppresses renameRemote entirely — a mirror cloud → local
 	// never writes remote (a local rename resolves as trashLocal + download).
-	const renames = plan.seedMode || direction === "pull"
+	const renames = plan.seedMode || direction === "pull" || opts.uncertainRemoteInventory
 		? []
 		: detectRenames(local, remote, base, opts, ignored);
 	const renamedPaths = new Set<string>();
@@ -484,25 +554,14 @@ export function planSync(
 	}
 
 	/* ---- per-file decisions ---- */
-	const allPaths = new Set<string>();
-	for (const p of local.files.keys()) allPaths.add(p);
-	for (const p of remote.files.keys()) allPaths.add(p);
-	for (const p of base.keys()) allPaths.add(p);
-
-	let deletes = 0;
-	let modifies = 0;
+	const eligibleFiles = new Set([...localFiles, ...remoteFiles]);
+	const allPaths = new Set([...eligibleFiles, ...base.keys()]);
+	const affectedFiles = new Set<string>();
 	for (const path of allPaths) {
-		// v0.5.0+: internal sync files at the vault root (shared preferences,
-		// current and legacy names, stray tmp files) are managed ONLY via
-		// explicit client calls — never planned (no download/upload/trash),
-		// whatever the scan data says.
-		if (!path.includes("/") && path.startsWith(".filen-")) continue;
-		// Excluded-but-present locally (ignore pattern, dotfile toggle, size
-		// limit, …): "ignored" must never be read as "deleted" — suppress ALL
-		// ops and leave the base record untouched.
-		if (local.excluded.has(path)) continue;
-		// Ignored folder prefix: no ops, no base cleanup (base preserved).
-		if ((isIgnored(path, ignored) || opts.protectPath?.(path))) continue;
+		if (!eligibleFiles.has(path) && isProtected(path, false)) continue;
+		// An incomplete listing cannot prove a missing remote copy (or that
+		// a path is safe for a new upload). Keep local files and base intact.
+		if (opts.uncertainRemoteInventory && !remote.files.has(path)) continue;
 		// Rename source/target paths are fully handled by the renameRemote op —
 		// never also plan a delete for the source or an upload for the target.
 		if (renamedPaths.has(path)) continue;
@@ -514,123 +573,108 @@ export function planSync(
 			opts,
 			plan.seedMode,
 		);
+		// A keep-both conflict is atomic for planning purposes. If its
+		// generated copy would be excluded, don't overwrite either version.
+		if (decision.ops.some(op => (op.path !== path && isProtected(op.path, false))
+			|| (op.toPath && isProtected(op.toPath, false)))) continue;
 		plan.ops.push(...decision.ops);
-		deletes += decision.deletes;
-		modifies += decision.modifies;
+		if (decision.deletes || decision.modifies) {
+			for (const op of decision.ops) {
+				affectedFiles.add(op.path);
+				if (op.toPath) affectedFiles.add(op.toPath);
+			}
+		}
 		if (decision.conflict) plan.conflicts.push(decision.conflict);
 	}
 
 	/* ---- folders ---- */
-	// Actual current dir sets (dirs + parent chains of files).
-	const localActual = new Set<string>(local.folders);
-	for (const f of local.files.keys()) for (const p of parentChains(f)) localActual.add(p);
-	const remoteActual = new Set<string>();
-	for (const d of remote.folders.keys()) if (d !== "") remoteActual.add(d);
-	for (const f of remote.files.keys()) for (const p of parentChains(f)) remoteActual.add(p);
+	const localActual = actualFolders(local.folders, local.files.keys());
+	const remoteActual = actualFolders(remote.folders.keys(), remote.files.keys());
 
-	// Base evidence: a dir previously contained synced files.
+	// A counterpart still exists if the path is occupied, even by a file
+	// rather than a folder. A file removal doesn't itself remove its parents.
+	const plannedLocal = new Set([...localActual, ...local.files.keys()]);
+	const plannedRemote = new Set([...remoteActual, ...remote.files.keys()]);
+	const protectedParents = new Set<string>();
+	for (const p of [...local.excluded, ...(local.unverifiedPaths ?? [])]) {
+		addPathAndParents(protectedParents, p);
+		addPathAndParents(plannedLocal, p);
+	}
+	const unavailableLocalFolders = new Set(protectedParents);
+	// Base evidence: a dir previously contained synced files. A protected
+	// base-only path, though, is not evidence that the file is absent.
 	const baseDirs = new Set<string>();
 	for (const p of base.keys()) {
-		for (const parent of parentChains(p)) baseDirs.add(parent);
+		if (isProtected(p, false)) addPathAndParents(protectedParents, p);
+		else addParents(baseDirs, p);
 	}
 
-	// Planned post-sync existence (for prune safety): downloads create local
-	// dirs, uploads create remote dirs. Excluded-but-present local files keep
-	// existing in the vault — count them (and their parent dirs) as planned
-	// local so their remote folders are never pruned.
-	const plannedLocal = new Set<string>(localActual);
-	const plannedRemote = new Set<string>(remoteActual);
-	for (const p of local.excluded) {
-		plannedLocal.add(p);
-		for (const parent of parentChains(p)) plannedLocal.add(parent);
-	}
+	const localAdditions = new Set<string>();
+	const remoteAdditions = new Set<string>();
+	const localRemovals = new Set<string>();
+	const remoteRemovals = new Set<string>();
 	for (const op of plan.ops) {
-		if (op.kind === "download") for (const p of parentChains(op.path)) plannedLocal.add(p);
-		if (op.kind === "upload") for (const p of parentChains(op.path)) plannedRemote.add(p);
+		if (op.kind === "download") addPathAndParents(localAdditions, op.path);
+		if (op.kind === "upload") addPathAndParents(remoteAdditions, op.path);
+		if (op.kind === "trashLocal") localRemovals.add(op.path);
+		if (op.kind === "trashRemote") remoteRemovals.add(op.path);
 		if (op.kind === "renameLocal" && op.toPath) {
-			for (const p of parentChains(op.toPath)) plannedLocal.add(p);
+			localRemovals.add(op.path);
+			addPathAndParents(localAdditions, op.toPath);
 		}
 		if (op.kind === "renameRemote" && op.toPath) {
-			// The rename target's parent chain must exist remotely post-sync.
-			for (const p of parentChains(op.toPath)) plannedRemote.add(p);
+			remoteRemovals.add(op.path);
+			addPathAndParents(remoteAdditions, op.toPath);
 		}
 	}
-	const plannedLocalArr = [...plannedLocal];
-	const plannedRemoteArr = [...plannedRemote];
+	for (const p of localAdditions) plannedLocal.add(p);
+	for (const p of remoteAdditions) plannedRemote.add(p);
 
-	// Prunes FIRST (deepest-first): only dirs with base evidence whose
-	// counterpart side has fully vanished after the planned file ops
-	// (modify-beats-delete for dirs too).
-	const prunedRemote = new Set<string>();
-	// v0.4.0 feature D: a cached remote tree (events fast-poll) is not
-	// tree-fresh → skip remote-folder pruning entirely; file-level logic is
-	// unaffected. A full dir/tree re-enables pruning.
-	// v0.7.0: pull never prunes remote folders (the cloud is the source).
-	if (!opts.skipRemoteFolderPrune && direction !== "pull") {
-		const remoteDirsDeepestFirst = [...remoteActual].sort((a, b) => b.length - a.length);
-		for (const d of remoteDirsDeepestFirst) {
-			if ((isIgnored(d, ignored) || opts.protectPath?.(d))) continue; // ignored prefix: leave remote dirs alone
-			if (!remote.folders.has(d)) continue; // only actual remote dirs can be trashed
-			if (!baseDirs.has(d)) continue; // brand-new remote dir → mkdirLocal instead
-			if (plannedLocalArr.some(p => pathAtOrUnder(d, p))) continue;
-			prunedRemote.add(d);
-			plan.ops.push({ kind: "trashRemoteDir", path: d });
-		}
-	}
-	const prunedLocal = new Set<string>();
-	// v0.7.0: push never prunes local folders (the vault is the source).
-	if (direction !== "push") {
-		const localDirsDeepestFirst = [...localActual].sort((a, b) => b.length - a.length);
-		for (const d of localDirsDeepestFirst) {
-			if ((isIgnored(d, ignored) || opts.protectPath?.(d))) continue; // ignored prefix: leave local dirs alone
-			if (!baseDirs.has(d)) continue;
-			if (plannedRemoteArr.some(p => pathAtOrUnder(d, p))) continue;
-			// every local file under d must be getting trashed for this to be safe
-			if ([...local.files.keys()].some(f => pathAtOrUnder(d, f)
-				&& !plan.ops.some(op => op.kind === "trashLocal" && op.path === f))) continue;
-			prunedLocal.add(d);
-			plan.ops.push({ kind: "trashLocalDir", path: d });
-		}
-	}
+	// Plan prunes before mkdirs, but execute them after the file ops. Cached
+	// inventory continues to suppress remote prunes; known incompleteness
+	// suppresses both sides because neither subtree can be trusted.
+	const prunedRemote = !opts.uncertainRemoteInventory && !opts.skipFolderPruning && !opts.skipRemoteFolderPrune && direction !== "pull"
+		? planFolderPrunes("trashRemoteDir", remoteActual, remote.files.keys(), d => remote.folders.has(d),
+			baseDirs, plannedLocal, remoteAdditions, remoteRemovals, protectedParents, isProtected, plan, affectedFiles)
+		: new Set<string>();
+	const prunedLocal = !opts.uncertainRemoteInventory && !opts.skipFolderPruning && direction !== "push"
+		? planFolderPrunes("trashLocalDir", localActual, local.files.keys(), d => local.folders.has(d),
+			baseDirs, plannedRemote, localAdditions, localRemovals, protectedParents, isProtected, plan, affectedFiles)
+		: new Set<string>();
 
-	// mkdir ops (safe, ensure-exists both sides) — skip pruned dirs.
-	// v0.7.0: mkdir only towards the mirror target (push → remote,
-	// pull → local); a mirror never creates folders on its source side.
-	if (direction !== "pull") {
-		for (const d of localActual) {
-			if ((isIgnored(d, ignored) || opts.protectPath?.(d))) continue;
-			if (!remoteActual.has(d) && !prunedLocal.has(d)) {
+	// Don't infer mkdirs from excluded descendants. Explicit in-scope
+	// folders may still be mirrored even if they contain no eligible files.
+	const localDirs = actualFolders(local.folders, localFiles);
+	const remoteDirs = actualFolders(remote.folders.keys(), remoteFiles);
+	if (direction !== "pull" && !opts.uncertainRemoteInventory) {
+		for (const d of localDirs) {
+			if (isProtected(d, true)) continue;
+			if (!remoteActual.has(d) && !remote.files.has(d) && !prunedLocal.has(d)) {
 				plan.ops.push({ kind: "mkdirRemote", path: d });
 			}
 		}
 	}
-	// Folders that exist locally because they hold excluded files — no
-	// mkdirLocal needed for those.
-	const excludedLocalDirs = new Set<string>();
-	for (const p of local.excluded) {
-		for (const parent of parentChains(p)) excludedLocalDirs.add(parent);
-	}
 	if (direction !== "push") {
-		for (const d of remoteActual) {
-			if ((isIgnored(d, ignored) || opts.protectPath?.(d))) continue;
-			if (!localActual.has(d) && !prunedRemote.has(d) && !excludedLocalDirs.has(d)) {
+		for (const d of remoteDirs) {
+			if (isProtected(d, true)) continue;
+			if (!localActual.has(d) && !local.files.has(d) && !prunedRemote.has(d) && !unavailableLocalFolders.has(d)) {
 				plan.ops.push({ kind: "mkdirLocal", path: d });
 			}
 		}
 	}
 
 	/* ---- mass-change abort (guard 2) ---- */
-	const totalFiles = new Set([...local.files.keys(), ...remote.files.keys()]).size;
+	const totalFiles = eligibleFiles.size;
 	if (
 		!plan.seedMode
 		&& !opts.ignoreMassChangeGuard
 		&& totalFiles > 0
 		&& opts.massChangeAbortPercent < 100
-		&& (deletes + modifies) > (opts.massChangeAbortPercent / 100) * totalFiles
+		&& affectedFiles.size > (opts.massChangeAbortPercent / 100) * totalFiles
 	) {
 		plan.aborted = true;
 		plan.abortReason =
-			`mass-change guard: ${deletes + modifies} deletes/modifies exceeds `
+			`mass-change guard: ${affectedFiles.size} deletes/modifies exceeds `
 			+ `${opts.massChangeAbortPercent}% of ${totalFiles} files — aborted; `
 			+ `run "Sync now (ignore mass-change guard)" to proceed`;
 		return plan;

@@ -51,12 +51,41 @@ export function allowlistAllows(normalized: string, cfg: string, allowlist: stri
 	return false;
 }
 
-export function shouldExcludePath(
+export type PathExclusion = (path: string, isDir: boolean) => string | null;
+
+/** Compile both user sources once and share the rule with both inventories. */
+export async function loadPathExclusions(vault: Vault, opts: LocalScanOptions): Promise<PathExclusion> {
+	const extra = await vault.adapter.exists(".filenignore") ? await vault.adapter.read(".filenignore") : "";
+	const rules = parseIgnorePatterns(`${opts.ignorePatterns}\n${extra}`);
+	const folders = (opts.ignoredFolders ?? []).map(normalizeVaultPath).filter(Boolean);
+	const cfg = normalizeVaultPath(vault.configDir);
+	return (path, isDir) => {
+		const normalized = normalizeVaultPath(path);
+		if (folders.some(prefix => normalized === prefix || normalized.startsWith(prefix + "/"))) {
+			return "ignored folder";
+		}
+		const underConfig = normalized === cfg || normalized.startsWith(cfg + "/");
+		const segments = normalized.split("/");
+		if (!underConfig && opts.excludeDotFiles && segments.some(segment => segment.startsWith("."))) {
+			return "dotfile";
+		}
+		if (matchesIgnore(rules, normalized, isDir)) return "ignore pattern";
+		// An exception cannot recreate a directory that is itself excluded.
+		let parent = "";
+		for (const segment of segments.slice(0, -1)) {
+			parent = parent === "" ? segment : `${parent}/${segment}`;
+			if (matchesIgnore(rules, parent, true)) return "ignore pattern";
+		}
+		return null;
+	};
+}
+
+function shouldExcludePath(
 	path: string,
 	isDir: boolean,
 	configDir: string,
 	opts: LocalScanOptions,
-	ignoreRulesText: string,
+	exclude: PathExclusion,
 ): string | null {
 	const normalized = normalizeVaultPath(path);
 	// v0.5.0+: internal sync files at the vault root (the shared-preferences
@@ -81,45 +110,17 @@ export function shouldExcludePath(
 		if (!opts.syncConfigDir || !allowlistAllows(normalized, cfg, opts.configSyncAllowlist)) {
 			return "config dir";
 		}
-		// Allowlisted config path: fall through to the remaining rules — but
-		// skip the dotfile check below (every config path has a dot-segment).
-	}
-	for (const folder of opts.ignoredFolders ?? []) {
-		const prefix = normalizeVaultPath(folder);
-		if (prefix.length > 0 && (normalized === prefix || normalized.startsWith(prefix + "/"))) {
-			return "ignored folder";
-		}
 	}
 	const segments = normalized.split("/");
-	for (const segment of segments) {
-		if (segment === ".trash") return "trash folder";
-		// Allowlisted config paths are exempt from the dotfile rule — the
-		// config dir itself is a dot-segment, so the rule would kill them all.
-		if (!underConfig && segment.startsWith(".")) {
-			if (opts.excludeDotFiles) return "dotfile";
-		}
-	}
+	if (segments.includes(".trash")) return "trash folder";
 	if (!isDir && normalized.endsWith(TMP_SUFFIX)) return "stray tmp file";
 	const base = segments[segments.length - 1] as string;
 	if (isReservedName(base)) return "reserved name";
-	if (matchesIgnore(parseIgnorePatterns(ignoreRulesText), normalized, isDir)) {
-		return "ignore pattern";
-	}
-	return null;
+	return exclude(normalized, isDir);
 }
 
-export async function scanLocalVault(vault: Vault, opts: LocalScanOptions): Promise<LocalTree> {
-	// Merge ignore patterns from settings + .filenignore in vault root.
-	let ignoreText = opts.ignorePatterns;
-	try {
-		if (await vault.adapter.exists(".filenignore")) {
-			const extra = await vault.adapter.read(".filenignore");
-			ignoreText = `${ignoreText}\n${extra}`;
-		}
-	} catch {
-		// unreadable .filenignore — proceed with settings patterns only
-	}
-	const rulesText = ignoreText;
+export async function scanLocalVault(vault: Vault, opts: LocalScanOptions, exclude?: PathExclusion): Promise<LocalTree> {
+	const excludePath = exclude ?? await loadPathExclusions(vault, opts);
 
 	const skipped: Array<{ path: string; reason: string }> = [];
 	const excluded = new Set<string>();
@@ -130,7 +131,7 @@ export async function scanLocalVault(vault: Vault, opts: LocalScanOptions): Prom
 	const files = new Map<string, LocalFile>();
 	const allPaths: string[] = [];
 	const addScannedFile = (path: string, mtime: number, size: number): void => {
-		const reason = shouldExcludePath(path, false, vault.configDir, opts, rulesText);
+		const reason = shouldExcludePath(path, false, vault.configDir, opts, excludePath);
 		if (reason) {
 			skipped.push({ path, reason });
 			excluded.add(path); // exists in the vault — ignored ≠ deleted
@@ -152,7 +153,21 @@ export async function scanLocalVault(vault: Vault, opts: LocalScanOptions): Prom
 	const folders = new Set<string>();
 	const addScannedFolder = (path: string): void => {
 		if (path.length === 0) return;
-		if (shouldExcludePath(path, true, vault.configDir, opts, rulesText)) return;
+		const reason = shouldExcludePath(path, true, vault.configDir, opts, excludePath);
+		if (reason) {
+			// A structural config ancestor is not itself transferable, but
+			// an explicitly allowlisted descendant must still be able to sync.
+			if (reason === "config dir" && opts.syncConfigDir) {
+				const cfg = normalizeVaultPath(vault.configDir);
+				if (opts.configSyncAllowlist?.some(entry => {
+					const normalized = normalizeVaultPath(entry);
+					return normalized !== "" && `${cfg}/${normalized}`.startsWith(path + "/");
+				})) return;
+			}
+			excluded.add(path);
+			skipped.push({ path, reason });
+			return;
+		}
 		folders.add(path);
 	};
 

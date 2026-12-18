@@ -261,12 +261,15 @@ function makeMockClient() {
 			if (eventsError) throw eventsError;
 			return { events: eventsToReturn };
 		},
-		dirTree: async () => {
+		dirTree: async (root: string) => {
 			dirTreeCalls++;
+			const entry = folderInfo.get(root);
+			if (!entry) return { folders: [], files: [] };
+			const inScope = (path: string) => root === ROOT || path === entry.path || path.startsWith(entry.path + "/");
 			return {
-				folders: [...folderInfo.entries()].map(([uuid, info]) =>
-					uuid === ROOT ? [ROOT, "default", "base"] : [uuid, `enc:${info.path}`, info.parent]),
-				files: [...remoteFiles.values()].map(f => [
+				folders: [...folderInfo.entries()].filter(([, info]) => inScope(info.path)).map(([uuid, info]) =>
+					uuid === root ? [root, "default", "base"] : [uuid, `enc:${info.path}`, info.parent]),
+				files: [...remoteFiles.entries()].filter(([path]) => inScope(path)).map(([, f]) => [
 					f.uuid, "bucket", "region", 1, f.parent, `enc:${f.uuid}`, 2, 0,
 				]),
 			};
@@ -345,7 +348,7 @@ function makeMockClient() {
 			});
 			return uuid;
 		},
-		dirTrash: async () => undefined,
+		dirTrash: async (uuid: string) => { folderInfo.delete(uuid); },
 	};
 
 	const seedRemote = (path: string, text: string, lastModified: number): void => {
@@ -827,7 +830,8 @@ describe("events-based fast polling", () => {
 		saveState(app, state);
 
 		const run = await engine.run({ manual: false });
-		expect(eventsControl.dirTreeCalls).toBe(1); // events → full fetch
+		expect(eventsControl.dirTreeCalls).toBe(2); // full fetch, then scoped emptiness recheck
+		expect(run.opFailures).toBe(0);
 		const ops = run.plan?.ops ?? [];
 		expect(ops.some(op => op.kind === "trashRemoteDir" && op.path === "folder")).toBe(true);
 	});

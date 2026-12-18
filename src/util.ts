@@ -366,11 +366,12 @@ export function parseIgnorePatterns(text: string): IgnoreRule[] {
 export function matchesIgnore(rules: IgnoreRule[] | string, path: string, isDir = false): boolean {
 	const parsed = typeof rules === "string" ? parseIgnorePatterns(rules) : rules;
 	const normalized = normalizeVaultPath(path);
+	const parent = normalized.slice(0, Math.max(0, normalized.lastIndexOf("/")));
 	let ignored = false;
 	for (const rule of parsed) {
-		// The trailing "($|/)" in each rule's regex makes directory rules match
-		// everything beneath the directory as well.
-		if (!rule.regex.test(normalized)) continue;
+		// A directory rule may match an ancestor, not a file at its leaf.
+		const matchPath = rule.dirOnly && !isDir ? parent : normalized;
+		if (matchPath === "" || !rule.regex.test(matchPath)) continue;
 		ignored = !rule.negated;
 	}
 	return ignored;

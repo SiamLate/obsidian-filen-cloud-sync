@@ -402,8 +402,8 @@ export class FilenSyncSettingTab extends PluginSettingTab {
 			.setDesc(
 				"Probe Filen's events feed and skip the full remote scan when nothing "
 				+ "changed. A cached remote tree is reused for at most 30 minutes, then "
-				+ "always refreshed; while a cached tree is in use, remote-folder cleanup "
-				+ "(pruning) is skipped entirely, and any probe failure falls back to a "
+				+ "always refreshed; while a cached tree is in use, folder cleanup is skipped "
+				+ "on both sides, and any probe failure falls back to a "
 				+ "full scan. Manual \"Sync now\" runs always scan in full.",
 			)
 			.addToggle(toggle => toggle
